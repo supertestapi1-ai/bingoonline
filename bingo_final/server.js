@@ -18,7 +18,7 @@ const MAX_SERVER_PLAYERS = 80;
 // Disconnected post-game players are kept in the room until they explicitly leave
 // or the Host removes them. They do not block the next-round readiness count.
 const disconnectedPlayerTimers = new Map();
-const POST_GAME_RECONNECT_GRACE_MS = 15_000;
+const POST_GAME_RECONNECT_GRACE_MS = 3 * 60_000;
 
 function clearDisconnectedPlayerTimer(playerId) {
   const timer = disconnectedPlayerTimers.get(playerId);
@@ -90,6 +90,9 @@ function removeDisconnectedPlayer(playerId) {
 
   const room = db.getRoom(player.roomId);
   clearDisconnectedPlayerTimer(playerId);
+  // The next round may have started while the timer was running. Never delete
+  // a player in the middle of a game.
+  if (room && room.gameStatus === 'playing') return;
   releasePlayerCard(player);
   db.deletePlayer(playerId);
 
@@ -100,6 +103,8 @@ function removeDisconnectedPlayer(playerId) {
     if (!maybeResetRoomAfterEveryoneLeaves(room.roomId)) {
       broadcastRoom(room.roomId);
     }
+  } else if (room) {
+    broadcastRoom(room.roomId);
   }
 }
 
@@ -109,7 +114,7 @@ function scheduleDisconnectedPlayerCleanup(playerId) {
   const player = db.getPlayer(playerId);
   if (!player || player.connected) return;
   const room = db.getRoom(player.roomId);
-  if (!room || room.gameStatus !== 'ended' || playerId === room.hostId) return;
+  if (!room || room.gameStatus === 'playing' || playerId === room.hostId) return;
 
   const timer = setTimeout(() => {
     disconnectedPlayerTimers.delete(playerId);
@@ -129,14 +134,19 @@ function cleanupDisconnectedPlayersAtGameEnd(roomId) {
 
   if (disconnected.length > 0) {
     io.to(roomId).emit('post_game_reset_pending', {
-      message: `มีผู้เล่นที่หลุด/ออฟไลน์ ${disconnected.length} คน ระบบจะรอการเชื่อมต่อกลับ 15 วินาที และจะล้างเฉพาะคนที่ไม่กลับเข้ามาเท่านั้น`,
+      message: `มีผู้เล่นที่หลุด/ออฟไลน์ ${disconnected.length} คน ระบบจะรอการเชื่อมต่อกลับ ${POST_GAME_RECONNECT_GRACE_MS / 60_000} นาที และจะล้างเฉพาะคนที่ไม่กลับเข้ามาเท่านั้น`,
     });
   }
 }
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+const io = new Server(server, {
+  cors: { origin: '*' },
+  // Detect dead mobile connections in ~30s instead of the default ~45s.
+  pingInterval: 10_000,
+  pingTimeout: 20_000,
+});
 
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -204,12 +214,53 @@ function myCardPayload(playerId) {
   };
 }
 
+/** Every live socket currently attached to this player (two tabs, or an old dying connection). */
+function socketsOfPlayer(playerId) {
+  return [...io.sockets.sockets.values()].filter((s) => s.connected && s.data.playerId === playerId);
+}
+
+/** Attach a socket to an existing player and return everything the client needs to resume. */
+function resumePlayer(socket, room, playerId) {
+  clearDisconnectedPlayerTimer(playerId);
+  db.updatePlayer(playerId, { connected: true, socketId: socket.id });
+  if (playerId === room.hostId) db.updateRoom(room.roomId, { hostConnected: true });
+
+  socket.join(room.roomId);
+  socket.data.roomId = room.roomId;
+  socket.data.playerId = playerId;
+
+  return {
+    ok: true,
+    resumed: true,
+    roomId: room.roomId,
+    roomCode: room.roomCode,
+    playerId,
+    isHost: playerId === room.hostId,
+    state: roomStatePayload(room),
+    myCard: myCardPayload(playerId),
+  };
+}
+
 // ---------- socket handlers ----------
 
 io.on('connection', (socket) => {
-  // 1) HOST creates a room
-  socket.on('create_room', ({ hostName, config = {} }, cb = () => {}) => {
+  // All handlers go through here: one bad message or unexpected error must
+  // never take down the process, because every room lives in its memory.
+  const on = (event, handler) => socket.on(event, (payload, ack) => {
+    const cb = typeof ack === 'function' ? ack : () => {};
+    const data = payload && typeof payload === 'object' ? payload : {};
     try {
+      handler(data, cb);
+    } catch (e) {
+      console.error(`[${event}]`, e);
+      cb({ ok: false, error: 'เกิดข้อผิดพลาดในระบบ กรุณาลองใหม่' });
+    }
+  });
+
+  // 1) HOST creates a room
+  on('create_room', ({ hostName, config: rawConfig }, cb = () => {}) => {
+    try {
+      const config = rawConfig || {};
       const cleanHostName = String(hostName || '').trim();
       if (!cleanHostName) return cb({ ok: false, error: 'กรุณากรอกชื่อ Host ก่อนสร้างห้อง' });
       if (db.getPlayerCount() >= MAX_SERVER_PLAYERS) return cb({ ok: false, error: 'ผู้เล่นทั้ง Server ครบ 80 คนแล้ว กรุณารอจนกว่าจะมีผู้เล่นออก' });
@@ -282,14 +333,43 @@ io.on('connection', (socket) => {
   });
 
   // 2) PLAYER joins a room by code
-  socket.on('join_room', ({ roomCode, playerName }, cb = () => {}) => {
+  const joinRoom = ({ roomCode, playerName }, cb) => {
     const cleanPlayerName = String(playerName || '').trim();
     if (!cleanPlayerName) return cb({ ok: false, error: 'กรุณากรอกชื่อก่อนเข้าห้อง' });
     if (cleanPlayerName.length > 20) return cb({ ok: false, error: 'ชื่อยาวเกิน 20 ตัวอักษร' });
-    const room = db.getRoomByCode((roomCode || '').trim().toUpperCase());
+    const room = db.getRoomByCode(String(roomCode || '').trim().toUpperCase());
     if (!room) return cb({ ok: false, error: 'ไม่พบห้องนี้ ตรวจสอบ Room Code อีกครั้ง' });
 
     const existing = db.getPlayersByRoom(room.roomId);
+
+    // Same room code + same name as a player who dropped: give them their seat
+    // back (card and marks included). Covers people whose saved session is gone,
+    // e.g. they came back in a different browser. Never applies to the Host.
+    const sameName = existing.filter((p) => p.playerId !== room.hostId && p.playerName === cleanPlayerName);
+    const dropped = sameName.filter((p) => !p.connected);
+    if (dropped.length === 1) {
+      cb(resumePlayer(socket, room, dropped[0].playerId));
+      broadcastRoom(room.roomId);
+      return;
+    }
+    const online = sameName.find((p) => p.connected);
+    if (online) {
+      // The name may belong to a connection that died but has not timed out yet.
+      // Ask it: no answer means the player really dropped, so free the seat now.
+      const sockets = socketsOfPlayer(online.playerId);
+      let waiting = sockets.length;
+      let alive = false;
+      sockets.forEach((old) => old.timeout(3000).emit('are_you_there', (err) => {
+        if (err) old.disconnect(true);
+        else alive = true;
+        waiting -= 1;
+        if (waiting > 0) return;
+        if (alive) return cb({ ok: false, error: 'ชื่อนี้มีคนใช้อยู่ในห้องแล้ว กรุณาใช้ชื่ออื่น' });
+        if (socket.connected) joinRoom({ roomCode, playerName }, cb);
+      }));
+      if (waiting > 0) return;
+    }
+
     const activeInRoom = existing.filter((p) => p.connected || p.playerId === room.hostId);
     if (db.getPlayerCount() >= MAX_SERVER_PLAYERS) return cb({ ok: false, error: 'ผู้เล่นทั้ง Server ครบ 80 คนแล้ว กรุณารอจนกว่าจะมีผู้เล่นออก' });
     if (activeInRoom.length >= room.maxPlayers) return cb({ ok: false, error: 'ห้องเต็มแล้ว' });
@@ -340,42 +420,35 @@ io.on('connection', (socket) => {
     if (joiningAfterGame) {
       socket.emit('start_new_card_selection');
     }
-  });
+  };
+  on('join_room', joinRoom);
 
   // 3) Reconnect (after refresh / dropped connection)
-  socket.on('rejoin_room', ({ roomCode, playerId }, cb = () => {}) => {
-    const room = db.getRoomByCode((roomCode || '').trim().toUpperCase());
+  on('rejoin_room', ({ roomCode, playerId }, cb = () => {}) => {
+    const room = db.getRoomByCode(String(roomCode || '').trim().toUpperCase());
     if (!room) return cb({ ok: false, error: 'ไม่พบห้องนี้' });
     const player = db.getPlayer(playerId);
     if (!player || player.roomId !== room.roomId) {
       return cb({ ok: false, error: 'ไม่พบผู้เล่นคนนี้ในห้อง' });
     }
 
-    clearDisconnectedPlayerTimer(playerId);
-    db.updatePlayer(playerId, { connected: true, socketId: socket.id });
-    if (playerId === room.hostId) db.updateRoom(room.roomId, { hostConnected: true });
-
-    socket.join(room.roomId);
-    socket.data.roomId = room.roomId;
-    socket.data.playerId = playerId;
-
-    cb({
-      ok: true,
-      roomId: room.roomId,
-      roomCode: room.roomCode,
-      playerId,
-      isHost: playerId === room.hostId,
-      state: roomStatePayload(db.getRoom(room.roomId)),
-      myCard: myCardPayload(playerId),
-    });
+    cb(resumePlayer(socket, room, playerId));
     broadcastRoom(room.roomId);
     if (room.gameStatus === 'ended' && room.playAgainChoices?.[playerId] === 'new' && !db.getPlayer(playerId)?.selectedCardId) {
       socket.emit('start_new_card_selection');
     }
   });
 
+  // Liveness check + full refresh, used when a phone returns from the background.
+  on('sync_room', (_payload, cb) => {
+    const { roomId, playerId } = socket.data;
+    const room = db.getRoom(roomId);
+    if (!room || !db.getPlayer(playerId)) return cb({ ok: false });
+    cb({ ok: true, playerId, isHost: playerId === room.hostId, state: roomStatePayload(room), myCard: myCardPayload(playerId) });
+  });
+
   // Preview a card's numbers before selecting (read-only, no lock taken)
-  socket.on('preview_card', ({ cardId }, cb = () => {}) => {
+  on('preview_card', ({ cardId }, cb = () => {}) => {
     const { roomId } = socket.data;
     const card = db.getCard(cardId);
     if (!card || card.roomId !== roomId) return cb({ ok: false, error: 'ไม่พบบัตรนี้' });
@@ -386,12 +459,13 @@ io.on('connection', (socket) => {
   });
 
   // 4) Select a card (server-authoritative lock — also supports choosing a NEW card after game over)
-  socket.on('select_card', ({ cardId }, cb = () => {}) => {
+  on('select_card', ({ cardId }, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room) return cb({ ok: false, error: 'ไม่พบห้อง' });
 
     const player = db.getPlayer(playerId);
+    if (!player) return cb({ ok: false, error: 'ไม่พบผู้เล่นในห้อง กรุณาเข้าห้องใหม่' });
     const choosingNewAfterGame = room.gameStatus === 'ended'
       && player
       && player.playerId !== room.hostId
@@ -435,7 +509,7 @@ io.on('connection', (socket) => {
   });
 
   // 5) Release currently selected card (only allowed before game starts)
-  socket.on('change_card', (_payload, cb = () => {}) => {
+  on('change_card', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.gameStatus !== 'lobby') {
@@ -452,7 +526,7 @@ io.on('connection', (socket) => {
   });
 
   // 6) Host starts the game — locks all cards
-  socket.on('start_game', (_payload, cb = () => {}) => {
+  on('start_game', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) return cb({ ok: false, error: 'เฉพาะ Host เท่านั้นที่เริ่มเกมได้' });
@@ -472,7 +546,7 @@ io.on('connection', (socket) => {
   });
 
   // 7) Host draws a number — no repeats
-  socket.on('draw_number', (_payload, cb = () => {}) => {
+  on('draw_number', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) return cb({ ok: false, error: 'เฉพาะ Host เท่านั้นที่สุ่มเลขได้' });
@@ -494,12 +568,13 @@ io.on('connection', (socket) => {
       calledNumbers,
       remaining: total - calledNumbers.length,
     });
-    broadcastRoom(roomId);
+    // number_drawn already carries everything that changed, so the full
+    // room_state (all cards of the room) is not re-sent on every draw.
     cb({ ok: true, number: num });
   });
 
   // 8) Player marks a number on their own card — validated server-side
-  socket.on('mark_number', ({ number }, cb = () => {}) => {
+  on('mark_number', ({ number }, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     const player = db.getPlayer(playerId);
@@ -537,11 +612,19 @@ io.on('connection', (socket) => {
     }
 
     cb({ ok: true, markedNumbers, bingo: !!bingoInfo });
-    broadcastRoom(roomId);
+    // Only the Host shows other players' mark counts. Broadcasting the full
+    // room_state to everyone on every tap is what froze large rooms.
+    if (bingoInfo) broadcastRoom(roomId);
+    else {
+      socketsOfPlayer(room.hostId).forEach((s) => s.emit('player_progress', {
+        playerId,
+        markedCount: markedNumbers.length,
+      }));
+    }
   });
 
   // 9) Host ends the game
-  socket.on('end_game', (_payload, cb = () => {}) => {
+  on('end_game', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) return cb({ ok: false, error: 'เฉพาะ Host เท่านั้น' });
@@ -549,14 +632,14 @@ io.on('connection', (socket) => {
     db.updateRoom(roomId, { gameStatus: 'ended' });
     io.to(roomId).emit('game_ended', { winners: room.winners });
     broadcastRoom(roomId);
-    // Disconnected players get a 15-second reconnect grace. Connected players
+    // Disconnected players get a reconnect grace period. Connected players
     // continue into the normal play-again flow.
     cleanupDisconnectedPlayersAtGameEnd(roomId);
     cb({ ok: true });
   });
 
   // Host removes a player from the lobby before the game starts.
-  socket.on('kick_player', ({ targetPlayerId }, cb = () => {}) => {
+  on('kick_player', ({ targetPlayerId }, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) return cb({ ok: false, error: 'เฉพาะ Host เท่านั้นที่เตะผู้เล่นได้' });
@@ -566,13 +649,12 @@ io.on('connection', (socket) => {
     if (!target || target.roomId !== roomId) return cb({ ok: false, error: 'ไม่พบผู้เล่นคนนี้ในห้อง' });
     clearDisconnectedPlayerTimer(targetPlayerId);
     releasePlayerCard(target);
-    const targetSocket = target.socketId ? io.sockets.sockets.get(target.socketId) : null;
-    if (targetSocket) {
+    socketsOfPlayer(targetPlayerId).forEach((targetSocket) => {
       targetSocket.emit('kicked', { message: 'Host นำคุณออกจากห้องแล้ว' });
       targetSocket.leave(roomId);
       targetSocket.data.roomId = null;
       targetSocket.data.playerId = null;
-    }
+    });
     db.deletePlayer(targetPlayerId);
     if (room.gameStatus === 'ended') {
       const choices = { ...(room.playAgainChoices || {}) };
@@ -586,7 +668,7 @@ io.on('connection', (socket) => {
   });
 
   // Leave room: player releases their card; Host closes the entire room.
-  socket.on('leave_room', (_payload, cb = () => {}) => {
+  on('leave_room', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room) return cb({ ok: false, error: 'ไม่พบห้อง' });
@@ -638,7 +720,7 @@ io.on('connection', (socket) => {
     return { ok: true, chosen, total: players.length, allChosen, allReady };
   }
 
-  socket.on('play_again_choice', ({ choice }, cb = () => {}) => {
+  on('play_again_choice', ({ choice }, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room) return cb({ ok: false, error: 'ไม่พบห้อง' });
@@ -702,7 +784,7 @@ io.on('connection', (socket) => {
   // Host can manually open the same Room Code for a brand-new group once
   // all old non-host players have left. This prevents the Host from being
   // stuck on the results screen waiting forever.
-  socket.on('host_reset_room', (_payload, cb = () => {}) => {
+  on('host_reset_room', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) {
@@ -730,7 +812,7 @@ io.on('connection', (socket) => {
 
   // Host explicitly starts the next round once every player has chosen
   // reuse/new and every player has a valid selected card.
-  socket.on('start_next_round', (_payload, cb = () => {}) => {
+  on('start_next_round', (_payload, cb = () => {}) => {
     const { roomId, playerId } = socket.data;
     const room = db.getRoom(roomId);
     if (!room || room.hostId !== playerId) {
@@ -744,11 +826,12 @@ io.on('connection', (socket) => {
       return cb({ ok: false, error: 'ยังมีผู้เล่นที่ยังไม่ได้เลือกบัตรใหม่' });
     }
 
-    const players = db.getPlayersByRoom(roomId).filter((p) => p.playerId !== room.hostId && p.connected);
-    const choices = room.playAgainChoices || {};
-
     // Keep every selected card locked and clear marks before the new round.
-    players.forEach((p) => {
+    // Offline players who still hold a card are included, so they can come back
+    // mid-round with a clean card that nobody else has taken.
+    const roundPlayers = db.getPlayersByRoom(roomId).filter((p) => p.playerId !== room.hostId);
+    roundPlayers.forEach((p) => {
+      clearDisconnectedPlayerTimer(p.playerId);
       db.updatePlayer(p.playerId, { markedNumbers: [] });
       if (p.selectedCardId) {
         db.updateCard(p.selectedCardId, { status: 'selected', selectedBy: p.playerId });
@@ -756,7 +839,7 @@ io.on('connection', (socket) => {
     });
 
     // Any card not selected by a player is available for future selection.
-    const kept = new Set(players.map((p) => p.selectedCardId).filter(Boolean));
+    const kept = new Set(roundPlayers.map((p) => p.selectedCardId).filter(Boolean));
     db.getCardsByRoom(roomId).forEach((c) => {
       if (!kept.has(c.cardId)) db.updateCard(c.cardId, { status: 'available', selectedBy: null });
     });
@@ -775,7 +858,7 @@ io.on('connection', (socket) => {
   });
 
   // Fetch my own card explicitly (used right after reconnect / card select)
-  socket.on('get_my_card', (_payload, cb = () => {}) => {
+  on('get_my_card', (_payload, cb = () => {}) => {
     const { playerId } = socket.data;
     cb({ ok: true, myCard: myCardPayload(playerId) });
   });
@@ -786,11 +869,19 @@ io.on('connection', (socket) => {
     const room = db.getRoom(roomId);
     if (!room) return;
 
+    // A phone that switches network reconnects on a new socket long before the
+    // old one times out. That late disconnect must not mark the player offline.
+    const other = socketsOfPlayer(playerId).find((s) => s.id !== socket.id);
+    if (other) {
+      db.updatePlayer(playerId, { socketId: other.id });
+      return;
+    }
+
     db.updatePlayer(playerId, { connected: false });
     if (playerId === room.hostId) {
       db.updateRoom(roomId, { hostConnected: false });
       io.to(roomId).emit('host_disconnected');
-    } else if (room.gameStatus === 'ended') {
+    } else if (room.gameStatus !== 'playing') {
       // Keep a short reconnect grace, then permanently remove the old session.
       scheduleDisconnectedPlayerCleanup(playerId);
     }

@@ -6,9 +6,21 @@ let config = { cardCount:30, maxPlayers:20, numberMin:1, numberMax:75 };
 let selectedRange = {min:1,max:75};
 let selectedPreviewCard = null;
 let isChoosingNewCard = false;
-const SESSION_REJOIN_GRACE_MS = 60_000;
+let myCard = null;
+// The server decides whether a seat still exists. This limit only stops a very
+// old saved session from pulling someone back into a forgotten room.
+const SESSION_REJOIN_GRACE_MS = 12 * 60 * 60_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 function saveSession(){localStorage.setItem('bingo_playerId',me.playerId||'');localStorage.setItem('bingo_roomCode',me.roomCode||'');localStorage.setItem('bingo_sessionSeenAt',String(Date.now()));}
 function clearSession(){localStorage.removeItem('bingo_playerId');localStorage.removeItem('bingo_roomCode');localStorage.removeItem('bingo_sessionSeenAt');}
+// Every button goes through here, so it always gets an answer: a reply, a
+// timeout, or "reconnecting". Nothing is queued and silently lost while offline.
+function request(event,payload,cb){
+  if(!socket.connected)return cb({ok:false,offline:true,error:'กำลังเชื่อมต่อใหม่ กรุณารอสักครู่'});
+  socket.timeout(REQUEST_TIMEOUT_MS).emit(event,payload,(err,res)=>cb(err?{ok:false,timedOut:true,error:'เซิร์ฟเวอร์ตอบช้า กรุณาลองใหม่'}:res));
+}
+function showConnBanner(on){$('conn-banner').classList.toggle('hidden',!on);}
+function goHome(msg,type='error'){clearSession();state=null;myCard=null;isChoosingNewCard=false;me={playerId:null,roomCode:null,isHost:false};showConnBanner(false);$('modal-bingo').classList.add('hidden');$('modal-preview').classList.add('hidden');screen('screen-home');if(msg)toast(msg,type);}
 
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -40,7 +52,7 @@ $('btn-create-room').onclick=()=>{
   const min=selectedRange.min,max=selectedRange.max;
   if(!Number.isInteger(min)||!Number.isInteger(max)||min<1||max<min||max>999||max-min+1<25)return toast('ช่วงเลขต้องมีอย่างน้อย 25 ตัว และไม่เกิน 999','error');
   const btn=$('btn-create-room');btn.disabled=true;btn.classList.add('loading');
-  socket.emit('create_room',{hostName,config:{...config,numberMin:min,numberMax:max}},res=>{
+  request('create_room',{hostName,config:{...config,numberMin:min,numberMax:max}},res=>{
     btn.disabled=false;btn.classList.remove('loading');
     if(!res?.ok)return toast(res?.error||'สร้างห้องไม่สำเร็จ','error');
     me={playerId:res.playerId,roomCode:res.roomCode,isHost:true};saveSession();
@@ -51,8 +63,12 @@ $('btn-create-room').onclick=()=>{
 $('btn-join-room').onclick=()=>{
   const code=$('input-room-code').value.trim().toUpperCase(); if(!code)return toast('กรุณาใส่รหัสห้อง','error');
   const name=requireName($('input-player-name'),'ชื่อของคุณ'); if(!name)return;
-  socket.emit('join_room',{roomCode:code,playerName:name},res=>{
+  const btn=$('btn-join-room');btn.disabled=true;
+  request('join_room',{roomCode:code,playerName:name},res=>{
+  btn.disabled=false;
   if(!res?.ok)return toast(res?.error||'เข้าห้องไม่สำเร็จ','error');
+  if(res.resumed){me={playerId:res.playerId,roomCode:res.roomCode,isHost:false};resumeRoom(res);toast('ยินดีต้อนรับกลับ เล่นต่อได้เลย','success');return;}
+  myCard=null;
   me={playerId:res.playerId,roomCode:res.roomCode,isHost:false};
   saveSession();
   toast('เข้าห้องสำเร็จ','success');
@@ -72,19 +88,66 @@ $('btn-join-room').onclick=()=>{
 };
 $('input-room-code').oninput=e=>e.target.value=e.target.value.toUpperCase();
 
-socket.on('connect',()=>{ const seen=Number(localStorage.getItem('bingo_sessionSeenAt')||0); if(me.playerId&&me.roomCode&&seen&&Date.now()-seen<=SESSION_REJOIN_GRACE_MS){ socket.emit('rejoin_room',{roomCode:me.roomCode,playerId:me.playerId},res=>{ if(!res?.ok){clearSession();state=null;me={playerId:null,roomCode:null,isHost:false};return;} saveSession();me.isHost=!!res.isHost;state=res.state;renderAll();if(res.myCard)renderMyCard(res.myCard); }); } else if(me.playerId||me.roomCode){ clearSession();me={playerId:null,roomCode:null,isHost:false}; } });
-socket.on('connect_error',()=>toast('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้','error'));
-socket.on('room_state',s=>{state=s;renderAll();if(document.querySelector('#screen-pick.active'))renderCardGrid();});
-socket.on('game_started',()=>{isChoosingNewCard=false;toast('เกมเริ่มแล้ว! 🎱','success');screen('screen-game');socket.emit('get_my_card',{},res=>{if(res?.ok&&res.myCard)renderMyCard(res.myCard);});});
-socket.on('number_drawn',info=>{if(state){state.currentNumber=info.number;state.calledNumbers=info.calledNumbers;}renderCurrent();renderCalledHistory();renderNumberBoard();});
+function resumeRoom(res){
+  me.isHost=!!res.isHost;state=res.state;myCard=res.myCard||null;saveSession();showConnBanner(false);
+  const mine=state.players.find(p=>p.playerId===me.playerId);
+  isChoosingNewCard=state.gameStatus==='ended'&&state.playAgainChoices?.[me.playerId]==='new'&&!mine?.selectedCardId;
+  if(state.gameStatus==='lobby'&&!document.querySelector('#screen-pick.active'))screen('screen-lobby');
+  renderAll();
+  if(document.querySelector('#screen-pick.active'))renderCardGrid();
+}
+let rejoining=false;
+function rejoin(){
+  if(rejoining||!socket.connected||!me.playerId||!me.roomCode)return;
+  rejoining=true;const playerId=me.playerId;
+  request('rejoin_room',{roomCode:me.roomCode,playerId},res=>{
+    rejoining=false;
+    if(me.playerId!==playerId)return;
+    if(res?.ok)return resumeRoom(res);
+    // No answer is not a rejection: keep the session and try again.
+    if(res?.timedOut||res?.offline){if(socket.connected)rejoin();return;}
+    goHome('กลับเข้าห้องเดิมไม่ได้ ห้องถูกปิดหรือคุณไม่ได้อยู่ในห้องแล้ว');
+  });
+}
+socket.on('connect',()=>{
+  if(!me.playerId||!me.roomCode){showConnBanner(false);return;}
+  const seen=Number(localStorage.getItem('bingo_sessionSeenAt')||0);
+  // The time limit applies only to a freshly opened page, never to a running game.
+  if(!state&&Date.now()-seen>SESSION_REJOIN_GRACE_MS){clearSession();me={playerId:null,roomCode:null,isHost:false};return;}
+  rejoin();
+});
+socket.on('disconnect',reason=>{if(me.playerId)showConnBanner(true);if(reason==='io server disconnect')socket.connect();});
+// Phones suspend the page when the screen locks or the user switches app, and the
+// socket can look connected while it is dead. Check it as soon as the page returns.
+let checking=false;
+function checkConnection(){
+  if(!me.playerId||document.visibilityState==='hidden')return;
+  if(!socket.connected){socket.connect();return;}
+  if(checking)return;checking=true;
+  socket.timeout(4000).emit('sync_room',{},(err,res)=>{
+    checking=false;
+    if(!me.playerId)return;
+    if(err){if(socket.connected)socket.disconnect();socket.connect();return;}
+    if(res?.ok&&res.playerId===me.playerId)resumeRoom(res);else rejoin();
+  });
+}
+document.addEventListener('visibilitychange',checkConnection);
+window.addEventListener('pageshow',e=>{if(e.persisted)checkConnection();});
+window.addEventListener('online',checkConnection);
+socket.on('connect_error',()=>{if(me.playerId)showConnBanner(true);else toast('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กำลังลองใหม่','error');});
+socket.on('room_state',s=>{state=s;if(me.playerId)localStorage.setItem('bingo_sessionSeenAt',String(Date.now()));renderAll();if(document.querySelector('#screen-pick.active'))renderCardGrid();});
+socket.on('are_you_there',cb=>cb());
+socket.on('player_progress',info=>{const p=state?.players.find(x=>x.playerId===info.playerId);if(!p)return;p.markedCount=info.markedCount;renderHostPlayers();});
+socket.on('game_started',()=>{isChoosingNewCard=false;$('modal-preview').classList.add('hidden');toast('เกมเริ่มแล้ว! 🎱','success');screen('screen-game');loadMyCard();});
+socket.on('number_drawn',info=>{if(state){state.currentNumber=info.number;state.calledNumbers=info.calledNumbers;}renderCurrent();renderCalledHistory();renderNumberBoard();renderMyCard();});
 socket.on('host_disconnected',()=>toast('Host หลุดการเชื่อมต่อชั่วคราว','error'));
 socket.on('post_game_reset_pending',info=>{toast(info?.message||'ผู้เล่นชุดเดิมออกจากห้องหมดแล้ว ระบบกำลังเตรียมห้องสำหรับชุดใหม่','success');});
-socket.on('kicked',msg=>{clearSession();state=null;me={playerId:null,roomCode:null,isHost:false};$('modal-bingo').classList.add('hidden');screen('screen-home');toast(msg?.message||'คุณถูก Host นำออกจากห้อง','error');});
-socket.on('room_closed',msg=>{clearSession();state=null;me={playerId:null,roomCode:null,isHost:false};$('modal-bingo').classList.add('hidden');screen('screen-home');toast(msg?.message||'Host ปิดห้องแล้ว','error');});
+socket.on('kicked',msg=>goHome(msg?.message||'คุณถูก Host นำออกจากห้อง'));
+socket.on('room_closed',msg=>goHome(msg?.message||'Host ปิดห้องแล้ว'));
 socket.on('bingo',info=>{renderWinners(state);openBingo(info);});
 socket.on('game_ended',info=>{isChoosingNewCard=false;renderResults(info.winners||[]);screen('screen-results');});
 socket.on('game_reset',()=>{isChoosingNewCard=false;$('modal-bingo').classList.add('hidden');toast('พร้อมสำหรับรอบใหม่แล้ว 🎉','success');screen('screen-lobby');renderAll();});
-socket.on('start_new_card_selection',()=>{isChoosingNewCard=true;selectedPreviewCard=null;renderCardGrid();screen('screen-pick');toast('รับบัตรใหม่แล้ว 🎟️ เลือกบัตรใหม่ได้เลย','success');});
+socket.on('start_new_card_selection',()=>{isChoosingNewCard=true;selectedPreviewCard=null;if(state)renderCardGrid();screen('screen-pick');toast('รับบัตรใหม่แล้ว 🎟️ เลือกบัตรใหม่ได้เลย','success');});
 socket.on('play_again_progress',info=>{
  if($('play-again-status'))$('play-again-status').textContent=`เลือกแล้ว ${info.chosen}/${info.total} คน — รอคนอื่น…`;
  renderNextRoundControls();
@@ -113,7 +176,7 @@ function renderAll(){
  renderLobbyPlayers();renderCurrent();renderCalledHistory();renderNumberBoard();renderWinners(state);renderHostPlayers();
  const mine=state.players.find(p=>p.playerId===me.playerId);$('lobby-my-status').innerHTML=me.isHost?'👑 คุณคือ Host — ไม่ต้องเลือกบัตร':mine?.selectedCardId?`✅ บัตรของคุณ <strong>#${pad(getCardNumber(mine.selectedCardId))}</strong> พร้อมเล่น`:'🎟️ คุณยังไม่ได้เลือกบัตร';
  if(state.gameStatus==='lobby'){const activeId=document.querySelector('.screen.active')?.id;if(activeId==='screen-results'||activeId==='screen-game')screen('screen-lobby');}
- else if(state.gameStatus==='playing'){screen('screen-game');socket.emit('get_my_card',{},res=>{if(res?.ok&&res.myCard)renderMyCard(res.myCard);});}
+ else if(state.gameStatus==='playing'){screen('screen-game');if(!me.isHost&&(mine?.selectedCardId||null)!==(myCard?.cardId||null))loadMyCard();else renderMyCard();}
  else if(state.gameStatus==='ended'){renderResults(state.winners||[]);if(isChoosingNewCard){renderCardGrid();screen('screen-pick');}else{screen('screen-results');}renderNextRoundControls();}
 }
 function getMeName(){return state?.players.find(p=>p.playerId===me.playerId)?.playerName||'Player';}
@@ -145,7 +208,7 @@ function renderLobbyPlayers(){
      const p=state.players.find(x=>x.playerId===btn.dataset.kick);
      if(!p)return;
      if(confirm(`ต้องการเตะ "${p.playerName}" ออกจากห้องใช่ไหม?`)){
-       socket.emit('kick_player',{targetPlayerId:p.playerId},res=>{
+       request('kick_player',{targetPlayerId:p.playerId},res=>{
          if(!res?.ok)toast(res?.error||'เตะผู้เล่นไม่สำเร็จ','error');
          else toast(`นำ ${p.playerName} ออกจากห้องแล้ว`,'success');
        });
@@ -154,21 +217,44 @@ function renderLobbyPlayers(){
  });
 }
 $('btn-go-pick-card').onclick=()=>{renderCardGrid();screen('screen-pick');};
-$('btn-start-game').onclick=()=>socket.emit('start_game',{},res=>{if(!res?.ok)toast(res.error,'error');});
+$('btn-start-game').onclick=()=>request('start_game',{},res=>{if(!res?.ok)toast(res.error,'error');});
 
-function renderCardGrid(){const grid=$('card-grid');grid.innerHTML='';const mine=state.players.find(p=>p.playerId===me.playerId)?.selectedCardId;const selected=new Set(state.cards.filter(c=>c.status==='selected').map(c=>c.cardId));$('pick-progress').textContent=`${selected.size}/${state.cards.length} ถูกเลือก`;state.cards.forEach(card=>{const isMine=card.cardId===mine;const locked=card.status==='selected'&&!isMine;const e=document.createElement('button');e.type='button';e.className=`select-card ${locked?'locked':''} ${isMine?'selected':''}`;e.innerHTML=`<div class="select-head"><b>บัตร #${pad(card.cardNumber)}</b><span>${isMine?'✓ ของฉัน':locked?'🔒 ถูกเลือก':'ว่าง'}</span></div><div class="bingo-head mini"><b>B</b><b>I</b><b>N</b><b>G</b><b>O</b></div><div class="bingo-grid card-preview-grid">${(card.numbers||[]).flat().map(n=>`<span>${n}</span>`).join('')}</div><div class="card-foot">${isMine?'✓ เลือกอยู่':locked?'✕ ถูกเลือกแล้ว':'แตะเพื่อดูบัตร'}</div>${locked?'<div class="card-lock-overlay">✕<small>ถูกเลือกแล้ว</small></div>':''}`;if(!locked)e.onclick=()=>openPreview(card);grid.appendChild(e);});}
+function renderCardGrid(){if(!state)return;const grid=$('card-grid');if(grid.dataset.roomId!==state.roomId||grid.children.length!==state.cards.length){grid.dataset.roomId=state.roomId;grid.innerHTML='';}const mine=state.players.find(p=>p.playerId===me.playerId)?.selectedCardId;const selected=new Set(state.cards.filter(c=>c.status==='selected').map(c=>c.cardId));$('pick-progress').textContent=`${selected.size}/${state.cards.length} ถูกเลือก`;state.cards.forEach((card,i)=>{const isMine=card.cardId===mine;const locked=card.status==='selected'&&!isMine;const sig=isMine?'mine':locked?'locked':'free';const old=grid.children[i];if(old?.dataset.sig===sig)return;const e=document.createElement('button');e.type='button';e.dataset.sig=sig;e.className=`select-card ${locked?'locked':''} ${isMine?'selected':''}`;e.innerHTML=`<div class="select-head"><b>บัตร #${pad(card.cardNumber)}</b><span>${isMine?'✓ ของฉัน':locked?'🔒 ถูกเลือก':'ว่าง'}</span></div><div class="bingo-head mini"><b>B</b><b>I</b><b>N</b><b>G</b><b>O</b></div><div class="bingo-grid card-preview-grid">${(card.numbers||[]).flat().map(n=>`<span>${n}</span>`).join('')}</div><div class="card-foot">${isMine?'✓ เลือกอยู่':locked?'✕ ถูกเลือกแล้ว':'แตะเพื่อดูบัตร'}</div>${locked?'<div class="card-lock-overlay">✕<small>ถูกเลือกแล้ว</small></div>':''}`;if(!locked)e.onclick=()=>openPreview(card);if(old)old.replaceWith(e);else grid.appendChild(e);});}
 function openPreview(card){selectedPreviewCard=card;$('preview-title').textContent=`บัตร #${pad(card.cardNumber)}`;$('preview-grid').innerHTML=(card.numbers||[]).flat().map(n=>`<span>${n}</span>`).join('');$('modal-preview').classList.remove('hidden');}
-$('btn-select-this-card').onclick=()=>{if(!selectedPreviewCard)return;socket.emit('select_card',{cardId:selectedPreviewCard.cardId},res=>{if(!res?.ok)return toast(res.error,'error');$('modal-preview').classList.add('hidden');toast(`เลือกบัตร #${pad(res.card.cardNumber)} แล้ว`,'success');if(isChoosingNewCard){renderCardGrid();$('pick-progress').textContent='✅ เลือกบัตรใหม่แล้ว • รอ Host เริ่มรอบใหม่';screen('screen-pick');}else{renderCardGrid();screen('screen-lobby');}});};
+$('btn-select-this-card').onclick=()=>{if(!selectedPreviewCard)return;request('select_card',{cardId:selectedPreviewCard.cardId},res=>{if(!res?.ok)return toast(res.error,'error');$('modal-preview').classList.add('hidden');toast(`เลือกบัตร #${pad(res.card.cardNumber)} แล้ว`,'success');if(isChoosingNewCard){renderCardGrid();$('pick-progress').textContent='✅ เลือกบัตรใหม่แล้ว • รอ Host เริ่มรอบใหม่';screen('screen-pick');}else{renderCardGrid();screen('screen-lobby');}});};
 
 function renderCurrent(){if(!state)return;const total=state.config.numberMax-state.config.numberMin+1;const n=state.currentNumber;const called=(state.calledNumbers||[]).length;const remaining=total-called;$('current-number').textContent=n??'–';$('remaining-label').textContent=remaining;$('called-count').textContent=called;if($('mobile-current-number'))$('mobile-current-number').textContent=n??'–';if($('mobile-called-count'))$('mobile-called-count').textContent=called;if($('mobile-remaining'))$('mobile-remaining').textContent=remaining;}
 function renderCalledHistory(){if(!state)return;const h=$('called-history');h.innerHTML='';[...(state.calledNumbers||[])].reverse().slice(0,22).forEach((n,i)=>{const e=document.createElement('span');e.className=`called-ball ${i===0?'latest':''}`;e.textContent=n;h.appendChild(e);});}
-function fillNumberBoard(b){if(!b||!state)return;b.innerHTML='';const called=new Set(state.calledNumbers||[]);const min=state.config.numberMin,max=state.config.numberMax;for(let n=min;n<=max;n++){const e=document.createElement('span');e.className=`number-dot ${called.has(n)?'called':''} ${state.currentNumber===n?'current':''}`;e.textContent=n;b.appendChild(e);}}
-function renderNumberBoard(){if(!state)return;const b=$('number-board');const main=$('host-main-number-board');const total=state.config.numberMax-state.config.numberMin+1;if($('number-board-total'))$('number-board-total').textContent=total;if($('host-main-board-count'))$('host-main-board-count').textContent=total;fillNumberBoard(b);fillNumberBoard(main);}
-function renderMyCard(card){if(!card)return;$('my-card-number').textContent=`บัตร #${pad(card.cardNumber)}`;const called=new Set(state?.calledNumbers||[]),marked=new Set(card.markedNumbers||[]),grid=$('my-card-grid');grid.innerHTML='';(card.numbers||[]).flat().forEach(n=>{const e=document.createElement('button');e.type='button';e.className=`cell ${called.has(n)?'ready':''} ${marked.has(n)?'marked':''}`;e.textContent=n;e.onclick=()=>{if(!called.has(n))return toast('เลขนี้ยังไม่ออก','error');socket.emit('mark_number',{number:n},res=>{if(!res?.ok)toast(res.error,'error');else{e.classList.add('marked');if(res.bingo)e.classList.add('bingo-hit');}});};grid.appendChild(e);});}
+function fillNumberBoard(b){if(!b||!state)return;const called=new Set(state.calledNumbers||[]);const min=state.config.numberMin,max=state.config.numberMax,key=`${min}-${max}`;if(b.dataset.range!==key){b.dataset.range=key;b.innerHTML='';for(let n=min;n<=max;n++){const e=document.createElement('span');e.className='number-dot';e.textContent=n;b.appendChild(e);}}[...b.children].forEach((e,i)=>{const n=min+i;e.classList.toggle('called',called.has(n));e.classList.toggle('current',state.currentNumber===n);});}
+function renderNumberBoard(){if(!state)return;const b=$('number-board');const main=$('host-main-number-board');const total=state.config.numberMax-state.config.numberMin+1;if($('number-board-total'))$('number-board-total').textContent=total;if($('host-main-board-count'))$('host-main-board-count').textContent=total;if(me.isHost){fillNumberBoard(b);fillNumberBoard(main);}}
+function loadMyCard(){if(me.isHost)return;request('get_my_card',{},res=>{if(!res?.ok)return;myCard=res.myCard||null;renderMyCard();});}
+// The 25 buttons are built once per card and then only change class. Rebuilding
+// them on every update swallowed taps that were in progress.
+function renderMyCard(){
+ if(me.isHost)return;
+ const grid=$('my-card-grid');
+ if(!myCard){grid.dataset.cardId='';grid.innerHTML='';$('my-card-number').textContent='ไม่มีบัตรในรอบนี้';return;}
+ $('my-card-number').textContent=`บัตร #${pad(myCard.cardNumber)}`;
+ if(grid.dataset.cardId!==myCard.cardId){
+  grid.dataset.cardId=myCard.cardId;grid.innerHTML='';
+  myCard.numbers.flat().forEach(n=>{const e=document.createElement('button');e.type='button';e.className='cell';e.textContent=n;e.onclick=()=>markNumber(n,e);grid.appendChild(e);});
+ }
+ const called=new Set(state?.calledNumbers||[]),marked=new Set(myCard.markedNumbers||[]);
+ [...grid.children].forEach(e=>{const n=+e.textContent;e.classList.toggle('ready',called.has(n));e.classList.toggle('marked',marked.has(n));if(!marked.has(n))e.classList.remove('bingo-hit');});
+}
+function markNumber(n,e){
+ if(!(state?.calledNumbers||[]).includes(n))return toast('เลขนี้ยังไม่ออก','error');
+ const cardId=myCard?.cardId;
+ request('mark_number',{number:n},res=>{
+  if(!res?.ok)return toast(res?.error||'ทำเครื่องหมายไม่สำเร็จ','error');
+  if(myCard?.cardId!==cardId)return;
+  myCard.markedNumbers=res.markedNumbers;if(res.bingo)e.classList.add('bingo-hit');renderMyCard();
+ });
+}
 function renderWinners(s){const list=$('host-winners');if(!list||!s)return;const ws=s.winners||[];$('winner-count').textContent=ws.length;list.innerHTML=ws.length?ws.map((w,i)=>`<div class="winner-item"><span class="winner-medal">${i===0?'🥇':i===1?'🥈':'🏆'}</span><div><b>${esc(w.playerName)}</b><small>บัตร #${pad(w.cardNumber)} • ${esc(w.pattern)}</small></div></div>`).join(''):'<div class="empty">ยังไม่มีใคร Bingo 🎯</div>';}
-function renderHostPlayers(){const list=$('host-player-list');if(!list||!state)return;const visible=state.players;$('host-player-count').textContent=visible.length;list.innerHTML=visible.map(p=>{const winner=(state.winners||[]).some(w=>w.playerId===p.playerId);const canKick=me.isHost&&!p.isHost&&(state.gameStatus==='lobby'||state.gameStatus==='ended');const kick=canKick?`<button class="kick-btn" data-kick-host="${p.playerId}" type="button">เตะ</button>`:'';return `<div class="host-player"><div><b>${p.isHost?'👑 ':''}${esc(p.playerName)} ${winner?'🏆 BINGO':''}</b><small>${p.selectedCardId?'บัตร #'+pad(getCardNumber(p.selectedCardId)):'ยังไม่เลือกบัตร'} • ✓ ${p.markedCount||0} ดวง ${winner?'• BINGO แล้ว':''}${!p.isHost&&!p.connected?' • 🔌 ออฟไลน์':''}</small></div><span class="online ${p.connected?'on':''}"></span>${kick}</div>`;}).join('');list.querySelectorAll('[data-kick-host]').forEach(btn=>{btn.onclick=()=>{const p=state.players.find(x=>x.playerId===btn.dataset.kickHost);if(!p)return;if(confirm(`ต้องการเตะ "${p.playerName}" ออกจากห้องใช่ไหม?`)){socket.emit('kick_player',{targetPlayerId:p.playerId},res=>{if(!res?.ok)toast(res.error||'เตะผู้เล่นไม่สำเร็จ','error');else toast(`นำ ${p.playerName} ออกจากห้องแล้ว`,'success');});}};});}
+function renderHostPlayers(){const list=$('host-player-list');if(!list||!state)return;const visible=state.players;$('host-player-count').textContent=visible.length;list.innerHTML=visible.map(p=>{const winner=(state.winners||[]).some(w=>w.playerId===p.playerId);const canKick=me.isHost&&!p.isHost&&(state.gameStatus==='lobby'||state.gameStatus==='ended');const kick=canKick?`<button class="kick-btn" data-kick-host="${p.playerId}" type="button">เตะ</button>`:'';return `<div class="host-player"><div><b>${p.isHost?'👑 ':''}${esc(p.playerName)} ${winner?'🏆 BINGO':''}</b><small>${p.selectedCardId?'บัตร #'+pad(getCardNumber(p.selectedCardId)):'ยังไม่เลือกบัตร'} • ✓ ${p.markedCount||0} ดวง ${winner?'• BINGO แล้ว':''}${!p.isHost&&!p.connected?' • 🔌 ออฟไลน์':''}</small></div><span class="online ${p.connected?'on':''}"></span>${kick}</div>`;}).join('');list.querySelectorAll('[data-kick-host]').forEach(btn=>{btn.onclick=()=>{const p=state.players.find(x=>x.playerId===btn.dataset.kickHost);if(!p)return;if(confirm(`ต้องการเตะ "${p.playerName}" ออกจากห้องใช่ไหม?`)){request('kick_player',{targetPlayerId:p.playerId},res=>{if(!res?.ok)toast(res.error||'เตะผู้เล่นไม่สำเร็จ','error');else toast(`นำ ${p.playerName} ออกจากห้องแล้ว`,'success');});}};});}
 function openBingo(info){$('bingo-names').innerHTML=`<div class="winner-big">🏆 ${esc(info.playerName)}</div><div class="winner-card">บัตร #${pad(info.cardNumber)}</div><div class="winner-pattern">${esc(info.pattern)}</div>`;$('modal-bingo').classList.remove('hidden');}
-function renderHostNextRoundPlayers(){const wrap=$('host-next-round-players');if(!wrap||!state||!me.isHost||state.gameStatus!=='ended')return;const players=state.players.filter(p=>!p.isHost);wrap.innerHTML=players.length?players.map(p=>{const choice=state.playAgainChoices?.[p.playerId];const status=!p.connected?'🔌 ออฟไลน์ • ไม่ได้นับในการรอรอบใหม่':choice==='new'?(p.selectedCardId?'🎟️ เลือกบัตรใหม่แล้ว':'🎟️ กำลังเลือกบัตรใหม่'):choice==='reuse'?'♻️ ใช้บัตรเดิม':'⏳ ยังไม่เลือก';return `<div class="next-player-row"><div><b>${esc(p.playerName)}</b><small>${status}</small></div><button class="kick-btn" data-kick-next="${p.playerId}" type="button">เตะ</button></div>`;}).join(''):'<div class="empty">ยังไม่มีผู้เล่นในรอบถัดไป</div>';wrap.querySelectorAll('[data-kick-next]').forEach(btn=>{btn.onclick=()=>{const p=state.players.find(x=>x.playerId===btn.dataset.kickNext);if(!p)return;if(confirm(`ต้องการเตะ "${p.playerName}" ออกจากห้องใช่ไหม?`)){socket.emit('kick_player',{targetPlayerId:p.playerId},res=>{if(!res?.ok)toast(res.error||'เตะผู้เล่นไม่สำเร็จ','error');});}};});}
+function renderHostNextRoundPlayers(){const wrap=$('host-next-round-players');if(!wrap||!state||!me.isHost||state.gameStatus!=='ended')return;const players=state.players.filter(p=>!p.isHost);wrap.innerHTML=players.length?players.map(p=>{const choice=state.playAgainChoices?.[p.playerId];const status=!p.connected?'🔌 ออฟไลน์ • ไม่ได้นับในการรอรอบใหม่':choice==='new'?(p.selectedCardId?'🎟️ เลือกบัตรใหม่แล้ว':'🎟️ กำลังเลือกบัตรใหม่'):choice==='reuse'?'♻️ ใช้บัตรเดิม':'⏳ ยังไม่เลือก';return `<div class="next-player-row"><div><b>${esc(p.playerName)}</b><small>${status}</small></div><button class="kick-btn" data-kick-next="${p.playerId}" type="button">เตะ</button></div>`;}).join(''):'<div class="empty">ยังไม่มีผู้เล่นในรอบถัดไป</div>';wrap.querySelectorAll('[data-kick-next]').forEach(btn=>{btn.onclick=()=>{const p=state.players.find(x=>x.playerId===btn.dataset.kickNext);if(!p)return;if(confirm(`ต้องการเตะ "${p.playerName}" ออกจากห้องใช่ไหม?`)){request('kick_player',{targetPlayerId:p.playerId},res=>{if(!res?.ok)toast(res.error||'เตะผู้เล่นไม่สำเร็จ','error');});}};});}
 function renderNextRoundControls(){
  const box=$('host-next-round-box');
  const btn=$('btn-host-next-round');
@@ -180,7 +266,8 @@ function renderNextRoundControls(){
  renderHostNextRoundPlayers();
  const s=getNextRoundStatus();
  if(!s.hasPlayers){
-   statusEl.textContent='✅ ผู้เล่นชุดเดิมออกจากห้องหมดแล้ว • พร้อมรอผู้เล่นใหม่';
+   const offline=(state.players||[]).filter(p=>!p.isHost).length;
+   statusEl.textContent=offline?`🔌 ผู้เล่นออฟไลน์ทั้งหมด ${offline} คน • รอให้กลับเข้ามา หรือเปิดห้องรอชุดใหม่ (คนเดิมจะถูกนำออก)`:'✅ ผู้เล่นชุดเดิมออกจากห้องหมดแล้ว • พร้อมรอผู้เล่นใหม่';
    btn.disabled=false;
    btn.textContent='🏠 เปิดรอผู้เล่นชุดใหม่';
    btn.dataset.mode='reset';
@@ -218,17 +305,17 @@ function renderResults(ws){const list=$('results-list');list.innerHTML=ws.length
  renderNextRoundControls();
 }
 
-function leaveRoom(){if(!me.roomCode)return;const host=me.isHost;const ok=confirm(host?'ออกจากห้องในฐานะ Host? ห้องจะถูกปิดและผู้เล่นทั้งหมดจะออกด้วย':'ต้องการออกจากห้องนี้ใช่ไหม?');if(!ok)return;socket.emit('leave_room',{},res=>{if(!res?.ok)return toast(res?.error||'ออกจากห้องไม่สำเร็จ','error');clearSession();state=null;me={playerId:null,roomCode:null,isHost:false};$('modal-bingo').classList.add('hidden');screen('screen-home');toast('ออกจากห้องแล้ว','success');});}
+function leaveRoom(){if(!me.roomCode)return;const host=me.isHost;const ok=confirm(host?'ออกจากห้องในฐานะ Host? ห้องจะถูกปิดและผู้เล่นทั้งหมดจะออกด้วย':'ต้องการออกจากห้องนี้ใช่ไหม?');if(!ok)return;request('leave_room',{},res=>{if(res?.offline||res?.timedOut)return toast(res.error,'error');goHome('ออกจากห้องแล้ว','success');});}
 $('btn-leave-lobby').onclick=leaveRoom;$('btn-leave-game').onclick=leaveRoom;$('btn-leave-results').onclick=leaveRoom;
-$('btn-draw-number').onclick=()=>socket.emit('draw_number',{},res=>{if(!res?.ok)toast(res.error,'error');});
-$('btn-end-game').onclick=()=>{if(confirm('ต้องการจบเกมตอนนี้ใช่ไหม?'))socket.emit('end_game',{},res=>{if(!res?.ok)toast(res.error,'error');});};
-function choosePlayAgain(choice){socket.emit('play_again_choice',{choice},res=>{if(!res?.ok)return toast(res.error,'error'); if($('play-again-status'))$('play-again-status').textContent=`เลือกแล้ว: ${choice==='new'?'🎟️ รับบัตรใหม่':'♻️ ใช้บัตรเดิม'} — รอ Host เริ่มรอบใหม่…`;});}
+$('btn-draw-number').onclick=()=>{const btn=$('btn-draw-number');btn.disabled=true;request('draw_number',{},res=>{btn.disabled=false;if(!res?.ok)toast(res?.error||'สุ่มเลขไม่สำเร็จ','error');});};
+$('btn-end-game').onclick=()=>{if(confirm('ต้องการจบเกมตอนนี้ใช่ไหม?'))request('end_game',{},res=>{if(!res?.ok)toast(res.error,'error');});};
+function choosePlayAgain(choice){request('play_again_choice',{choice},res=>{if(!res?.ok)return toast(res.error,'error'); if($('play-again-status'))$('play-again-status').textContent=`เลือกแล้ว: ${choice==='new'?'🎟️ รับบัตรใหม่':'♻️ ใช้บัตรเดิม'} — รอ Host เริ่มรอบใหม่…`;});}
 $('btn-new-card').onclick=()=>choosePlayAgain('new');
 $('btn-reuse-card').onclick=()=>choosePlayAgain('reuse');
 $('btn-host-next-round').onclick=()=>{
  const mode=$('btn-host-next-round').dataset.mode||'next';
  const event=mode==='reset'?'host_reset_room':'start_next_round';
- socket.emit(event,{},res=>{
+ request(event,{},res=>{
    if(!res?.ok)return toast(res.error||'การทำรายการไม่สำเร็จ','error');
    if(event==='host_reset_room'){screen('screen-lobby');renderAll();toast('เปิดห้องรอผู้เล่นใหม่แล้ว 🎉','success');}
  });

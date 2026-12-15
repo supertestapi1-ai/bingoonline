@@ -523,3 +523,6 @@ body.host-mode #screen-game .host-player{padding:9px}
   body.host-mode #screen-game #mobile-latest-bar b{font-size:1.1rem;margin-top:3px}
   body.host-mode #screen-game #mobile-latest-bar #mobile-current-number{font-size:1.45rem}
 }
+
+/* v29: connection status */
+.conn-banner{position:fixed;left:0;right:0;top:0;z-index:110;padding:10px 14px;background:#8d382c;color:#fff;text-align:center;font-weight:600}
